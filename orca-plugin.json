@@ -1,0 +1,27 @@
+{
+  "manifestVersion": 2,
+  "id": "agy-gemini-quota",
+  "name": "AGY Gemini 额度",
+  "version": "0.1.0",
+  "description": "在 Orca 底栏显示 CC Switch 当前 agy 账号的 Gemini 5 小时和每周剩余额度。",
+  "license": "MIT",
+  "repository": "https://github.com/vvd-han/orca-agy-gemini-quota",
+  "engines": { "orca": ">=1.4.280" },
+  "execution": "trusted-worker",
+  "pluginApi": 1,
+  "main": "src/worker.mjs",
+  "contributes": {
+    "commands": [
+      { "id": "agy-gemini-quota.refresh", "title": "重新读取 CC Switch 的 AGY 额度" }
+    ],
+    "statusBarItems": [
+      {
+        "id": "quota",
+        "icon": "gauge",
+        "text": "AGY —",
+        "tooltip": "正在读取 CC Switch 的 Gemini 额度…",
+        "command": "agy-gemini-quota.refresh"
+      }
+    ]
+  }
+}
