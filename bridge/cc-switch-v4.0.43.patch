@@ -1,0 +1,483 @@
+diff --git a/src-tauri/src/commands/agy_account.rs b/src-tauri/src/commands/agy_account.rs
+index 091c0506d94f788c73489b20a0be838882e8551c..6ec2f11020fcac017e56d4417d9f24419b7a5fe9 100644
+--- a/src-tauri/src/commands/agy_account.rs
++++ b/src-tauri/src/commands/agy_account.rs
+@@ -57,14 +57,14 @@ pub(crate) async fn agy_quota(
+     if !crate::services::agy_account::keychain::supported() {
+         return crate::services::subscription_agy::get_agy_subscription_quota().await;
+     }
+-    let result = match account_id {
+-        Some(account_id) => manager.quota(account_id).await,
+-        None => match manager.live_quota().await {
+-            Some(result) => result,
++    let account_id = match account_id {
++        Some(account_id) => account_id.to_owned(),
++        None => match manager.live_account_id().await {
++            Some(account_id) => account_id,
+             None => return crate::services::subscription_agy::get_agy_subscription_quota().await,
+         },
+     };
+-    Ok(match result {
++    let quota = match manager.quota(&account_id).await {
+         Ok(quota) => SubscriptionQuota {
+             tool: TOOL.to_string(),
+             credential_status: CredentialStatus::Valid,
+@@ -87,5 +87,7 @@ pub(crate) async fn agy_quota(
+         Err(AccountQuotaError::Failed(message)) => {
+             SubscriptionQuota::error(TOOL, CredentialStatus::Valid, message)
+         }
+-    })
++    };
++    manager.remember_current_quota(&account_id, &quota);
++    Ok(quota)
+ }
+diff --git a/src-tauri/src/services/agy_account/mod.rs b/src-tauri/src/services/agy_account/mod.rs
+index e54017cea0166bc7f561b94ac791d24bb6062a16..4d0b2449e5e54ce2811101442ab4d5dfce1120ce 100644
+--- a/src-tauri/src/services/agy_account/mod.rs
++++ b/src-tauri/src/services/agy_account/mod.rs
+@@ -16,9 +16,10 @@
+ pub mod keychain;
+ pub mod oauth;
+ pub mod quota;
++mod quota_bridge;
+ 
+ use std::collections::{BTreeMap, HashMap};
+-use std::path::PathBuf;
++use std::path::{Path, PathBuf};
+ use std::sync::Arc;
+ use std::time::Duration;
+ 
+@@ -27,6 +28,7 @@ use serde_json::Value;
+ use tokio::sync::{oneshot, Mutex};
+ 
+ use crate::error::AppError;
++use crate::services::subscription::SubscriptionQuota;
+ use crate::sync_utils::MutexExt;
+ use keychain::AgyLoginStore;
+ use oauth::{AgyOAuthError, TokenResponse};
+@@ -49,15 +51,21 @@ pub fn last_known_status() -> Option<AgyAccountStatus> {
+ }
+ 
+ /// 记下账号表；`current` 为 `Some` 时连同刚从钥匙串读到的当前登录一起记，`None` 沿用上次的。
+-fn remember(store: &StoreFile, current: Option<Option<String>>) {
++fn remember(data_dir: &Path, store: &StoreFile, current: Option<Option<String>>) {
+     let mut last = LAST_KNOWN.lock_recover();
++    let previous = last
++        .as_ref()
++        .and_then(|status| status.current_account_id.as_ref());
+     let current = match current {
+         Some(current) => current,
+-        None => last
+-            .as_ref()
+-            .and_then(|status| status.current_account_id.clone()),
++        None => previous.cloned(),
+     }
+     .filter(|id| store.accounts.contains_key(id));
++    // A snapshot belongs only to the previously known login in this process.
++    // Serialize both invalidation and publication with LAST_KNOWN.
++    if last.is_none() || previous != current.as_ref() {
++        quota_bridge::clear(data_dir);
++    }
+     *last = Some(AgyAccountStatus {
+         accounts: sorted_accounts(store),
+         current_account_id: current,
+@@ -200,7 +208,7 @@ impl AgyAccountManager {
+                 StoreFile::default()
+             }
+         };
+-        remember(&store, None);
++        remember(&data_dir, &store, None);
+         Self {
+             data_dir,
+             login,
+@@ -315,9 +323,8 @@ impl AgyAccountManager {
+         let mut store = self.store.lock().await;
+         let mut current = None;
+         if keychain::supported() {
+-            match self.read_live(&store, false).await {
+-                Ok(live) => {
+-                    let (id, changed) = absorb(&mut store, live, false);
++            match self.observe_live(&mut store).await {
++                Ok((id, changed)) => {
+                     current = id;
+                     if changed {
+                         self.persist(&store)?;
+@@ -325,7 +332,6 @@ impl AgyAccountManager {
+                 }
+                 Err(error) => log::warn!("[AgyAccount] 读取 agy 当前登录失败: {error}"),
+             }
+-            remember(&store, Some(current.clone()));
+         }
+         Ok(AgyAccountStatus {
+             accounts: sorted_accounts(&store),
+@@ -353,16 +359,23 @@ impl AgyAccountManager {
+             ));
+         }
+ 
+-        let live = self.read_live(&store, true).await?;
++        let live = match self.read_live(&store, true).await {
++            Ok(live) => live,
++            Err(error) => {
++                remember(&self.data_dir, &store, Some(None));
++                return Err(error);
++            }
++        };
+         if let LiveLogin::Unrecognized(raw) = &live {
++            remember(&self.data_dir, &store, Some(None));
+             self.stash_unrecognized(raw)?;
+         }
+         let (current, changed) = absorb(&mut store, live, true);
++        remember(&self.data_dir, &store, Some(current.clone()));
+         if changed {
+             self.persist(&store)?;
+         }
+         if current.as_deref() == Some(account_id) {
+-            remember(&store, Some(current));
+             return Ok(());
+         }
+ 
+@@ -370,6 +383,8 @@ impl AgyAccountManager {
+         let expected = refresh_token_of(&credential).map(str::to_string);
+         let encoded = keychain::encode(&credential)?;
+         let login = Arc::clone(&self.login);
++        // Do not publish from the old login during the write or if verification fails.
++        remember(&self.data_dir, &store, Some(None));
+         run_blocking(move || login.write(&encoded)).await?;
+ 
+         // 核验失败时只重读，避免再次覆盖 agy 可能已经更新过的登录。
+@@ -378,7 +393,7 @@ impl AgyAccountManager {
+                 let written = refresh_token_of(&credential);
+                 if written.is_some() && written == expected.as_deref() {
+                     log::info!("[AgyAccount] 已切换 agy 登录");
+-                    remember(&store, Some(Some(account_id.to_string())));
++                    remember(&self.data_dir, &store, Some(Some(account_id.to_string())));
+                     return Ok(());
+                 }
+             }
+@@ -426,6 +441,14 @@ impl AgyAccountManager {
+ 
+     // ---------- 额度 ----------
+ 
++    pub(crate) fn remember_current_quota(&self, account_id: &str, quota: &SubscriptionQuota) {
++        let last = LAST_KNOWN.lock_recover();
++        let current = last
++            .as_ref()
++            .and_then(|status| status.current_account_id.as_deref());
++        quota_bridge::update(&self.data_dir, current, account_id, quota);
++    }
++
+     /// 用这个账号自己的令牌查剩余额度（不用先切号）。令牌被拒时强制续期再试一次。
+     pub async fn quota(&self, account_id: &str) -> Result<quota::AccountQuota, AccountQuotaError> {
+         let token = self.access_token(account_id).await?;
+@@ -441,34 +464,24 @@ impl AgyAccountManager {
+         }
+     }
+ 
+-    /// agy 现在登着的号的额度（跟随 agy 登录的卡片用）。钥匙串里没有认得出的已收录账号时
+-    /// 返回 `None`（没登录、读不到、格式不认识、或用户在 CC Switch 里删过这个号），由调用方
+-    /// 改问 agy 自己。
+-    pub async fn live_quota(&self) -> Option<Result<quota::AccountQuota, AccountQuotaError>> {
+-        let account_id = self.live_account_id().await?;
+-        Some(self.quota(&account_id).await)
+-    }
+-
+     /// 把钥匙串里的登录收进账号表，返回它对应的已收录账号。
+-    async fn live_account_id(&self) -> Option<String> {
++    pub(crate) async fn live_account_id(&self) -> Option<String> {
+         if !keychain::supported() {
+             return None;
+         }
+         let mut store = self.store.lock().await;
+-        let live = match self.read_live(&store, false).await {
+-            Ok(live) => live,
++        let (id, changed) = match self.observe_live(&mut store).await {
++            Ok(observation) => observation,
+             Err(error) => {
+                 log::warn!("[AgyAccount] 读取 agy 当前登录失败: {error}");
+                 return None;
+             }
+         };
+-        let (id, changed) = absorb(&mut store, live, false);
+         if changed {
+             if let Err(error) = self.persist(&store) {
+                 log::warn!("[AgyAccount] 保存账号文件失败: {error}");
+             }
+         }
+-        remember(&store, Some(id.clone()));
+         id
+     }
+ 
+@@ -477,11 +490,9 @@ impl AgyAccountManager {
+         {
+             let mut store = self.store.lock().await;
+             if keychain::supported() {
+-                if let Ok(live) = self.read_live(&store, false).await {
+-                    if absorb(&mut store, live, false).1 {
+-                        if let Err(error) = self.persist(&store) {
+-                            log::warn!("[AgyAccount] 保存账号文件失败: {error}");
+-                        }
++                if let Ok((_, true)) = self.observe_live(&mut store).await {
++                    if let Err(error) = self.persist(&store) {
++                        log::warn!("[AgyAccount] 保存账号文件失败: {error}");
+                     }
+                 }
+             }
+@@ -539,6 +550,17 @@ impl AgyAccountManager {
+ 
+     // ---------- 内部 ----------
+ 
++    /// Feed an existing live-login read into LAST_KNOWN, even if saving the account store fails.
++    async fn observe_live(&self, store: &mut StoreFile) -> Result<(Option<String>, bool), AppError> {
++        let observation = self
++            .read_live(store, false)
++            .await
++            .map(|live| absorb(store, live, false));
++        let current = observation.as_ref().ok().and_then(|(id, _)| id.clone());
++        remember(&self.data_dir, store, Some(current));
++        observation
++    }
++
+     /// 读钥匙串里 agy 当前的登录并认出是谁。`store` 用来认 agy 1.5 起的新格式：那份 JSON 不再带
+     /// id_token，只有 `id_token_email`（可能带 `writer_id`），先按 refresh token、再按邮箱对已收录的号；
+     /// 都对不上（agy 里新登录的号）时用 access token 问 Google（若 access token 已过期则先拿
+@@ -618,7 +640,7 @@ impl AgyAccountManager {
+         let content = serde_json::to_vec_pretty(&snapshot)
+             .map_err(|source| AppError::JsonSerialize { source })?;
+         crate::config::atomic_write_private(&self.data_dir.join(STORE_FILENAME), &content)?;
+-        remember(store, None);
++        remember(&self.data_dir, store, None);
+         Ok(())
+     }
+ }
+diff --git a/src-tauri/src/services/agy_account/quota_bridge.rs b/src-tauri/src/services/agy_account/quota_bridge.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..bfd099f7ebad27a7796d5c140ac20ff6094812ad
+--- /dev/null
++++ b/src-tauri/src/services/agy_account/quota_bridge.rs
+@@ -0,0 +1,226 @@
++//! Passive, account-free snapshot of the Gemini quotas for the observed agy login.
++
++use std::io::ErrorKind;
++use std::path::Path;
++
++use serde::Serialize;
++
++use crate::error::AppError;
++use crate::services::subscription::{CredentialStatus, SubscriptionQuota};
++use crate::services::subscription_agy::{TIER_AGY_GEMINI_FIVE_HOUR, TIER_AGY_GEMINI_WEEKLY};
++
++const FILENAME: &str = "agy-current-quota-v1.json";
++
++#[derive(Serialize)]
++#[serde(rename_all = "camelCase")]
++struct Snapshot {
++    version: u8,
++    queried_at: i64,
++    #[serde(skip_serializing_if = "Option::is_none")]
++    five_hour: Option<Window>,
++    #[serde(skip_serializing_if = "Option::is_none")]
++    weekly: Option<Window>,
++}
++
++#[derive(Serialize)]
++#[serde(rename_all = "camelCase")]
++struct Window {
++    remaining_percent: u8,
++    resets_at: Option<i64>,
++}
++
++impl Snapshot {
++    fn from_quota(quota: &SubscriptionQuota) -> Option<Self> {
++        if quota.tool != "agy"
++            || !quota.success
++            || !matches!(quota.credential_status, CredentialStatus::Valid)
++        {
++            return None;
++        }
++        let queried_at = quota.queried_at.filter(|at| *at > 0)?;
++        let window = |name: &str| {
++            let tier = quota.tiers.iter().find(|tier| tier.name == name)?;
++            if !(0.0..=100.0).contains(&tier.utilization) {
++                return None;
++            }
++            Some(Window {
++                remaining_percent: (100.0 - tier.utilization).round() as u8,
++                resets_at: tier
++                    .resets_at
++                    .as_deref()
++                    .and_then(|raw| chrono::DateTime::parse_from_rfc3339(raw).ok())
++                    .map(|dt| dt.timestamp_millis()),
++            })
++        };
++        let five_hour = window(TIER_AGY_GEMINI_FIVE_HOUR);
++        let weekly = window(TIER_AGY_GEMINI_WEEKLY);
++        if five_hour.is_none() && weekly.is_none() {
++            return None;
++        }
++        Some(Self {
++            version: 1,
++            queried_at,
++            five_hour,
++            weekly,
++        })
++    }
++}
++
++// Both update and clear are called with LAST_KNOWN held, so a switch cannot
++// slip between the account check and the atomic replacement of the file.
++pub(super) fn update(
++    data_dir: &Path,
++    current: Option<&str>,
++    account_id: &str,
++    quota: &SubscriptionQuota,
++) {
++    if current != Some(account_id) {
++        return;
++    }
++    if let Some(snapshot) = Snapshot::from_quota(quota) {
++        match write_snapshot(data_dir, &snapshot) {
++            Ok(()) => return,
++            Err(error) => log::warn!("[AgyQuotaBridge] Snapshot write failed: {error}"),
++        }
++    }
++    clear(data_dir);
++}
++
++fn write_snapshot(data_dir: &Path, snapshot: &Snapshot) -> Result<(), AppError> {
++    let path = data_dir.join(FILENAME);
++    let mut temp =
++        tempfile::NamedTempFile::new_in(data_dir).map_err(|source| AppError::io(&path, source))?;
++    #[cfg(unix)]
++    {
++        use std::os::unix::fs::PermissionsExt;
++        temp.as_file()
++            .set_permissions(std::fs::Permissions::from_mode(0o600))
++            .map_err(|source| AppError::io(&path, source))?;
++    }
++    serde_json::to_writer(temp.as_file_mut(), snapshot)
++        .map_err(|source| AppError::JsonSerialize { source })?;
++    // Unlike config::write_json_file_private, replace the destination entry
++    // itself without following a final symlink to an unrelated file.
++    temp.persist(&path)
++        .map_err(|error| AppError::io(&path, error.error))?;
++    Ok(())
++}
++
++pub(super) fn clear(data_dir: &Path) {
++    if let Err(error) = std::fs::remove_file(data_dir.join(FILENAME)) {
++        if error.kind() != ErrorKind::NotFound {
++            log::warn!("[AgyQuotaBridge] Snapshot removal failed: {error}");
++        }
++    }
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++    use crate::services::subscription::QuotaTier;
++    use crate::services::subscription_agy::{
++        TIER_AGY_GEMINI_ARGON_WEEKLY, TIER_AGY_THIRD_PARTY_WEEKLY,
++    };
++    use serde_json::json;
++
++    fn tier(name: &str, utilization: f64, reset: Option<&str>) -> QuotaTier {
++        QuotaTier {
++            name: name.into(),
++            utilization,
++            resets_at: reset.map(str::to_string),
++            used_value_usd: Some(42.0),
++            max_value_usd: None,
++        }
++    }
++
++    fn quota() -> SubscriptionQuota {
++        SubscriptionQuota {
++            success: true,
++            credential_status: CredentialStatus::Valid,
++            queried_at: Some(1_767_000_000_456),
++            plan_name: Some("not part of the bridge".into()),
++            tiers: vec![
++                tier(TIER_AGY_GEMINI_ARGON_WEEKLY, 2.0, None),
++                tier(TIER_AGY_THIRD_PARTY_WEEKLY, 4.0, None),
++                tier(
++                    TIER_AGY_GEMINI_FIVE_HOUR,
++                    12.5,
++                    Some("2026-01-01T09:00:00.123+09:00"),
++                ),
++                tier(TIER_AGY_GEMINI_WEEKLY, 100.0, Some("invalid reset")),
++            ],
++            ..SubscriptionQuota::not_found("agy")
++        }
++    }
++
++    #[test]
++    fn exports_only_canonical_gemini_windows_and_epoch_milliseconds() {
++        let snapshot = Snapshot::from_quota(&quota()).unwrap();
++        assert_eq!(
++            serde_json::to_value(snapshot).unwrap(),
++            json!({
++                "version": 1,
++                "queriedAt": 1_767_000_000_456_i64,
++                "fiveHour": { "remainingPercent": 88, "resetsAt": 1_767_225_600_123_i64 },
++                "weekly": { "remainingPercent": 0, "resetsAt": null }
++            })
++        );
++    }
++
++    #[test]
++    fn omits_invalid_windows_and_rejects_empty_or_undated_results() {
++        let mut quota = quota();
++        quota.tiers[3].utilization = f64::NAN;
++        let partial = serde_json::to_value(Snapshot::from_quota(&quota).unwrap()).unwrap();
++        assert!(partial.get("weekly").is_none());
++        for invalid in [None, Some(0), Some(-1)] {
++            quota.queried_at = invalid;
++            assert!(Snapshot::from_quota(&quota).is_none());
++        }
++        quota.queried_at = Some(1);
++        quota.tiers[2].utilization = 101.0;
++        assert!(Snapshot::from_quota(&quota).is_none());
++    }
++
++    #[test]
++    fn inactive_results_neither_replace_nor_clear_the_active_file() {
++        let dir = tempfile::tempdir().unwrap();
++        let dir = dir.path();
++        let path = dir.join(FILENAME);
++        let success = quota();
++        let failure = SubscriptionQuota::not_found("agy");
++        update(dir, None, "first", &success);
++        assert!(!path.exists());
++        update(dir, Some("first"), "first", &success);
++        let before = std::fs::read(&path).unwrap();
++        #[cfg(unix)]
++        {
++            use std::os::unix::fs::PermissionsExt;
++            let mode = std::fs::metadata(&path).unwrap().permissions().mode();
++            assert_eq!(mode & 0o777, 0o600);
++        }
++        update(dir, Some("first"), "other", &failure);
++        assert_eq!(std::fs::read(&path).unwrap(), before);
++        update(dir, Some("first"), "first", &failure);
++        assert!(!path.exists());
++
++        update(dir, Some("first"), "first", &success);
++        clear(dir);
++        update(dir, Some("other"), "first", &success);
++        assert!(!path.exists());
++    }
++
++    #[cfg(unix)]
++    #[test]
++    fn atomic_export_replaces_the_symlink_without_touching_its_target() {
++        let dir = tempfile::tempdir().unwrap();
++        let dir = dir.path();
++        let target = dir.join("unrelated.json");
++        std::fs::write(&target, b"unchanged").unwrap();
++        let path = dir.join(FILENAME);
++        std::os::unix::fs::symlink(&target, &path).unwrap();
++        update(dir, Some("active"), "active", &quota());
++        assert!(std::fs::symlink_metadata(path).unwrap().is_file());
++        assert_eq!(std::fs::read(target).unwrap().as_slice(), b"unchanged");
++    }
++}

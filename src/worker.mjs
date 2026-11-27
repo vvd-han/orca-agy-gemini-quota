@@ -16,7 +16,7 @@ export function startQuotaStatus(orca, read = readQuota, pollMs = POLL_MS) {
     try {
       snapshot = await read(signal)
     } catch {
-      snapshot = { status: 'helper-error' }
+      snapshot = { status: 'unreadable' }
     }
     if (signal.aborted) return
     const display = statusDisplay(snapshot)

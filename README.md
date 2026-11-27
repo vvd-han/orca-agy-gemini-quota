@@ -1,41 +1,49 @@
 # AGY Gemini 额度 · Orca 插件
 
-在 Orca 底栏显示 CC Switch 当前 `agy 在用` 账户的 **Gemini 5 小时**和**Gemini 每周**剩余额度。短行沿用 Codex 的阅读顺序：先短周期，后长周期；每段先显示剩余百分比，再显示 CC Switch 提供的重置倒计时。例如：`AGY 85% 3h 11m · 93% 6d 16h`。悬停可看周期全名。图标和位置使用 Orca 的原生插件区，不修改 Codex 或 Orca 本体。
+在 Orca 底栏显示 CC Switch 记录的当前 `agy 在用` 账号的 **Gemini 5 小时**和**Gemini 每周**剩余额度。短行示例：`AGY 85% 3h 11m · 93% 6d 16h`。悬停可看周期和查询时间。
 
-## 数据和行为
+> **0.2.0 预览版需要配套的 CC Switch 导出补丁。** 原版 CC Switch 4.0.43 只在内存里保存这些结果，单独安装 Orca 插件不会出现数字。安装过 0.1.0 的用户如不希望读取窗口，应先停用旧版。
 
-- 只读 CC Switch「授权中心」里 Antigravity 的 `agy 在用` 账户，不读取其他账号的额度，也不显示 Claude/GPT、邮箱或令牌。
-- CC Switch 4.0.43 没有可供外部读取的本地额度文件；插件通过 macOS 辅助功能读取该页**已经显示**的数据，不向 Google 发请求，不接触 CC Switch 的登录文件，也不代替 CC Switch 刷新或切换账户。
-- 每 30 秒重读一次；点击底栏立即重读。要更新上游额度，仍在 CC Switch 点击该账户的刷新。未提供倒计时时只显示百分比。页面不可读、当前行无额度或应用退出时显示 `AGY —`，悬停提示原因，不保留上一个账户的值。
+## 数据如何流动
 
-## 下载并安装
+1. CC Switch 按自己的正常逻辑查询额度。补丁只在已有查询返回后，把当前账号这两档的百分比、重置时间和查询时间原子写入 `~/.cc-switch/agy-current-quota-v1.json`（权限 `0600`）。文件不包含账号、邮箱、令牌或原始响应。CC Switch 发现切号、退出登录或当前账号查询失败时，会清掉旧快照。
+2. Orca 插件每 30 秒只读这一份文件，点击底栏也只是重读文件。插件不启动或操作 CC Switch、不开窗口、不用辅助功能、不读取其他 CC Switch 文件，也不调用 `agy` 或网络。补丁没有增加查询或刷新计时器。
+3. 没有可读的快照、快照超过 30 分钟、或额度窗口之后已经重置时，不把旧数值当成当前额度显示。没有查询结果前显示 `AGY —`。
 
-适用于 **macOS 13.4+**（Apple Silicon 和 Intel）及 **Orca 1.4.280+**。已验证 CC Switch **4.0.43** 的授权中心；其它版的页面结构未验证。
+## 安装预览版
 
-1. 从 [GitHub Releases](https://github.com/vvd-han/orca-agy-gemini-quota/releases/latest) 下载 `orca-agy-gemini-quota-v*-macos-universal.zip` 并解压。不要选 GitHub 自动生成的 `Source code (zip)`，其中没有预编译读取器。
-2. 把解压得到的整个 `agy-gemini-quota` 文件夹交给 Orca 安装。若文件夹在「下载」中：
+**先准备导出端，再安装 Orca 插件。** 需要 macOS、Orca 1.4.280+，以及应用了本项目补丁的 CC Switch **v4.0.43**。目前读取端使用默认的 CC Switch 数据目录；使用自定义目录的安装暂不支持。
 
-   ```sh
-   orca plugin install "$HOME/Downloads/agy-gemini-quota" --environment local
-   ```
+### 1. 构建带导出的 CC Switch
 
-3. Orca 会显示本机 worker 的权限和确认命令。确认你信任这个插件后，用它给出的 `--approve` 指纹重新执行。Release 包不需要 Xcode、Swift 或 npm。
-4. 在 CC Switch 打开 **授权中心 → Antigravity**，保留窗口后切回 Orca。若底栏提示辅助功能未授权，在 macOS **系统设置 → 隐私与安全性 → 辅助功能**允许 Orca，再点底栏重试。关闭到托盘或切离授权中心后如果页面不可读，重新打开即可恢复。
+从本版本的 [GitHub Release](https://github.com/vvd-han/orca-agy-gemini-quota/releases/tag/v0.2.0-beta.1) 下载 `cc-switch-v4.0.43.patch`。取得 [CC Switch v4.0.43 源码](https://github.com/farion1231/cc-switch/tree/v4.0.43)（提交 `754fed72d428c66c1e6ed45f38601ac25ded90c6`），在 CC Switch 源码目录执行（按实际存放位置调整路径）：
 
-Release 同时提供 `.sha256` 文件。在下载目录执行 `shasum -a 256 -c <校验文件名>` 可校验 ZIP。预编译读取器使用临时签名，未经过 Apple 公证。
+```sh
+git apply --check "$HOME/Downloads/cc-switch-v4.0.43.patch"
+git apply "$HOME/Downloads/cc-switch-v4.0.43.patch"
+```
 
-卸载：在 Orca 的插件设置里移除「AGY Gemini 额度」，或执行 `orca plugin uninstall local.agy-gemini-quota --environment local`。
+按上游的[构建说明](https://github.com/farion1231/cc-switch/blob/v4.0.43/CONTRIBUTING.md#development-setup)构建和运行你自己的 CC Switch。未持有上游更新签名密钥时，可按该说明禁用自动更新产物的生成。本项目不自动替换官方版 CC Switch，也不提供以官方身份签名的安装包。以后更新 CC Switch 时请确认新版本是否还有导出功能。
 
-## 从源码构建
+### 2. 安装 Orca 插件读取端
 
-需要 macOS 的 Xcode Command Line Tools。此项目没有 npm 依赖。
+从 [GitHub Releases](https://github.com/vvd-han/orca-agy-gemini-quota/releases) 下载本版本的 `orca-agy-gemini-quota-v*-macos.zip`，解压得到 `agy-gemini-quota` 文件夹。如果解压到「下载」目录：
+
+```sh
+orca plugin install "$HOME/Downloads/agy-gemini-quota" --environment local
+```
+
+核对 Orca 显示的权限并执行其 `--approve` 命令。读取端不需要 Xcode、Rust、Swift 或 npm；源码也可用 `make package` 打包。**插件不会打开或前置 CC Switch 的授权中心。** 快照随 CC Switch 已有的托盘、官方额度卡片或授权中心查询更新；如果 CC Switch 没有在查询，插件会保持空白或在旧快照过期后清空。
+
+当前 Orca 的插件接口不支持把这一项放进左侧的原生额度区，也不接受彩色自定义图标。本插件保留 Orca 渲染的标准底栏项，不注入、不修改 Orca 本体。
+
+## 开发与卸载
 
 ```sh
 make test
-make package
-orca plugin install ./dist/agy-gemini-quota --environment local
+make release
 ```
 
-`make release` 构建双架构 ZIP 和 SHA-256 校验文件，输出到 `dist/`。`bin/read-cc-switch` 是本机编译的读取器，不提交到 Git；直接运行它时，输出只包含读取状态和两档 Gemini 额度。
+测试只用临时文件和模拟额度，不接触真实登录数据。ZIP 和 SHA-256 校验文件输出到 `dist/`；`bridge/` 下的补丁单独用于构建 CC Switch。插件可在 Orca 插件设置里移除，或执行 `orca plugin uninstall local.agy-gemini-quota --environment local`。
 
-许可证：[MIT](LICENSE)。
+许可证：[MIT](LICENSE)。CC Switch 源码补丁附有[上游 MIT 许可声明](https://github.com/vvd-han/orca-agy-gemini-quota/blob/v0.2.0-beta.1/bridge/CC-Switch-LICENSE)。
